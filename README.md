@@ -1,78 +1,78 @@
-# Samoléčba služeb: Uptime Kuma → n8n → Proxmox → Discord
+# Self-healing services: Uptime Kuma → n8n → Proxmox → Discord
 
-Malý automat, který se pokusí **bezpečně** opravit spadlou službu v LXC kontejneru, a když to nepomůže, zavolá člověka. Nejde o „restartuj vše, co spadne“, ale o přísně omezený zásah s pojistkami.
+A small automation that tries to **safely** fix a crashed service running in an LXC container and, if that does not help, calls a human. It is not "restart everything that fails", but a tightly limited intervention with safeguards.
 
-## Princip
+## How it works
 
-1. **Uptime Kuma** hlídá službu a při výpadku (DOWN) pošle webhook do n8n.
-2. **n8n** ověří token v hlavičce a rozhodne, jestli smí zasáhnout.
-3. Smí-li, přes **Proxmox API** udělá jeden restart (reboot) kontejneru.
-4. Počká, znovu ověří službu (healthcheck) a výsledek pošle na **Discord**.
-5. Cokoliv neočekávaného = **kritický alert pro člověka**, automat nic dalšího nedělá.
+1. **Uptime Kuma** monitors the service and sends a webhook to n8n when it goes DOWN.
+2. **n8n** checks the token in the header and decides whether it is allowed to act.
+3. If allowed, it performs a single reboot of the container through the **Proxmox API**.
+4. It waits, verifies the service again (healthcheck) and posts the result to **Discord**.
+5. Anything unexpected = a **critical alert for a human**; the automation does nothing more.
 
 ```
 Kuma (DOWN) → webhook → n8n
-   → je to DOWN? → whitelist + cooldown → stav CT v Proxmoxu
-   → reboot CT → čekání → healthcheck
-        ├─ OK        → Discord: info „služba zase běží“
-        └─ nefunguje → Discord: KRITICKÉ, zasahuje člověk
+   → is it DOWN? → whitelist + cooldown → CT state in Proxmox
+   → reboot CT → wait → healthcheck
+        ├─ OK     → Discord: info "service is running again"
+        └─ failed → Discord: CRITICAL, a human steps in
 ```
 
-## Pojistky (to nejdůležitější)
+## Safeguards (the most important part)
 
-| Pravidlo | Proč |
+| Rule | Why |
 |---|---|
-| **Whitelist** monitorů, kterých se automat smí dotknout | nic neznámého se nerestartuje |
-| **Jen reboot** běžícího a nezamčeného kontejneru | nestartuje zastavené CT, nemaže, neobnovuje zálohu |
-| **Cooldown** (výchozí 1 pokus za 60 min na službu) | žádná restartovací smyčka |
-| **Jeden pokus**, žádné opakování | když to nepomohlo, je problém jinde |
-| **Štítek `udrzba`** na kontejneru | při práci na serveru automat nezasahuje |
-| **Minimální práva** API tokenu (jen `VM.Audit` + `VM.PowerMgmt` na vybrané kontejnery) | obnova ze zálohy technicky nejde |
-| Každá chyba (API, healthcheck, zamčeno, mimo whitelist) | vede na kritický alert, ne na další akci |
-| **Bez zálohy naslepo** | obnova dat je vždy rozhodnutí člověka |
+| **Whitelist** of monitors the automation may touch | nothing unknown gets restarted |
+| **Reboot only**, and only of a running, unlocked container | never starts a stopped CT, deletes anything or restores a backup |
+| **Cooldown** (default 1 attempt per 60 min per service) | no restart loops |
+| **One attempt**, no retries | if it did not help, the problem is elsewhere |
+| **Tag `udrzba`** (maintenance) on the container | automation stays out while you work on the server |
+| **Minimal API token rights** (only `VM.Audit` + `VM.PowerMgmt` on selected containers) | restoring from backup is technically impossible |
+| Every error (API, healthcheck, locked, not whitelisted) | leads to a critical alert, never to another action |
+| **No blind restore** | restoring data is always a human decision |
 
-## Co je potřeba
+## Requirements
 
-- Uptime Kuma (notifikace typu Webhook, vlastní hlavička s tajným tokenem)
-- n8n (workflow v `workflow.json`)
-- Proxmox VE s uživatelem a API tokenem s omezenou rolí
-- Discord, dva webhooky (info a kritické)
+- Uptime Kuma (Webhook notification with a custom header carrying a secret token)
+- n8n (workflow in `workflow.json`)
+- Proxmox VE with a user and an API token with a restricted role
+- Discord, two webhooks (info and critical)
 
-## Nasazení (stručně)
+## Setup (short)
 
-1. **Proxmox:** vytvoř roli s právy `VM.Audit` a `VM.PowerMgmt`, uživatele a API token. Pokud má token zapnutou separaci práv (privsep), přidej ACL **uživateli i tokenu** a jen na vybrané kontejnery.
-2. **n8n:** naimportuj `workflow.json`. Vytvoř přihlašovací údaje:
-   - Header Auth pro webhook (hlavička s tajným tokenem z Kumy),
-   - Header Auth pro Proxmox (`Authorization: PVEAPIToken=uživatel!token=tajemství`),
-   - dva Discord webhooky (info, kritické).
-3. **Workflow:** v uzlu „Whitelist + cooldown“ vyplň `TARGETS`: ID monitoru z Kumy → číslo kontejneru, název a adresa healthchecku. Uprav adresu Proxmoxu a jméno uzlu v URL.
-4. **Kuma:** přidej notifikaci Webhook (URL z n8n, JSON, hlavička s tokenem) a zapni ji u vybraných monitorů.
-5. **Otestuj na testovacím kontejneru** (např. nginx), ne na ostré službě.
+1. **Proxmox:** create a role with `VM.Audit` and `VM.PowerMgmt`, a user and an API token. If the token has privilege separation (privsep) enabled, add the ACL for **both the user and the token**, and only on the selected containers.
+2. **n8n:** import `workflow.json`. Create the credentials:
+   - Header Auth for the webhook (header with the secret token from Kuma),
+   - Header Auth for Proxmox (`Authorization: PVEAPIToken=user!token=secret`),
+   - two Discord webhooks (info, critical).
+3. **Workflow:** in the "Whitelist + cooldown" node fill in `TARGETS`: Kuma monitor ID → container ID, name and healthcheck URL. Adjust the Proxmox address and node name in the URLs.
+4. **Kuma:** add a Webhook notification (n8n URL, JSON body, header with the token) and enable it on the chosen monitors.
+5. **Test on a throwaway container** (e.g. nginx), not on a production service.
 
-## Údržba
+## Maintenance
 
-- **Štítek `udrzba`** na kontejneru v Proxmoxu vypne zásah automatu pro tento kontejner.
-- Případně použij režim údržby v Kumě nebo workflow na chvíli deaktivuj.
+- The **tag `udrzba`** on a container in Proxmox switches the automation off for that container.
+- Alternatively use Kuma's maintenance mode, or deactivate the workflow for a while.
 
-## Doporučený test
+## Recommended test
 
-1. Testovací kontejner s jednoduchou službou, vlastní monitor v Kumě.
-2. Zastav službu → očekávej jeden reboot, healthcheck OK, zpráva na Discord.
-3. Rozbij službu natrvalo (např. zamaskuj) → očekávej reboot a **kritický alert**, žádný další pokus.
-4. Zopakuj výpadek do hodiny → očekávej alert (cooldown), žádný restart.
-5. Nastav štítek `udrzba` → očekávej alert, žádný restart.
+1. A test container with a simple service and its own Kuma monitor.
+2. Stop the service → expect one reboot, healthcheck OK, a message on Discord.
+3. Break the service permanently (e.g. mask the unit) → expect a reboot and a **critical alert**, no further attempt.
+4. Repeat the outage within an hour → expect an alert (cooldown), no restart.
+5. Set the tag `udrzba` → expect an alert, no restart.
 
-## Co jsme se při stavbě naučili
+## Lessons learned
 
-- API token se zapnutou separací práv potřebuje ACL i na samotného uživatele, jinak Proxmox vrací „Permission check failed“.
-- V n8n musí být v Header Auth správně *Name* (`Authorization`) a *Value* (celý řetězec tokenu). Prohozená pole dávají chybu neplatné hlavičky.
-- Cooldown se spotřebuje i při neúspěšném pokusu, při ladění ho dočasně sniž.
-- Kontrola „služba běží“ musí jít stejnou cestou, kterou službu používají uživatelé, jinak hlídáš něco jiného.
+- An API token with privilege separation needs an ACL on the user as well, otherwise Proxmox returns "Permission check failed".
+- In n8n Header Auth, *Name* must be `Authorization` and *Value* the whole token string. Swapped fields give an invalid header error.
+- The cooldown is consumed even by a failed attempt; lower it temporarily while debugging.
+- The healthcheck must go the same way users reach the service, otherwise you are monitoring something else.
 
-## Soubory
+## Files
 
-- `workflow.json`: workflow pro n8n bez přihlašovacích údajů. Hodnoty `PROXMOX_HOST`, `PVE_NODE`, `MONITOR_ID_1` a `CT_ADDRESS` nahraď svými.
+- `workflow.json`: n8n workflow without credentials. Replace the placeholders `PROXMOX_HOST`, `PVE_NODE`, `MONITOR_ID_1` and `CT_ADDRESS` with your own values.
 
-## Bezpečnost
+## Security
 
-V repozitáři nejsou žádná hesla, tokeny ani webhook URL. Tajné údaje patří jen do úložiště přihlašovacích údajů v n8n.
+The repository contains no passwords, tokens or webhook URLs. Secrets belong only in n8n's credential store.
