@@ -1,3 +1,5 @@
+**English** | [Česky](README.cs.md)
+
 # Self-healing services: Uptime Kuma → n8n → Proxmox → Discord
 
 A small automation that tries to **safely** fix a crashed service running in an LXC container and, if that does not help, calls a human. It is not "restart everything that fails", but a tightly limited intervention with safeguards.
