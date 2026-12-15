@@ -1,14 +1,14 @@
 {
-  "name": "Samoléčba CT (Uptime Kuma → Proxmox → Discord)",
+  "name": "Self-healing CT (Uptime Kuma → Proxmox → Discord)",
   "nodes": [
     {
       "parameters": {
-        "content": "## Samoléčba CT přes Uptime Kuma\n**Automat smí:** 1× reboot CT z whitelistu (uzel Whitelist + cooldown), jen když CT běží a není zamčený, max 1× za 60 min.\n**Automat nesmí:** startovat zastavený CT, obnovovat zálohu, zasahovat mimo whitelist, opakovat pokus.\n**Vše ostatní = kritický alert na Discord, zasahuje člověk.**\nPrávo tokenu v Proxmoxu je jen VM.Audit + VM.PowerMgmt na vybraná CT, obnova ze zálohy technicky nejde.",
+        "content": "## Container self-healing via Uptime Kuma\n**Automation may:** reboot a whitelisted CT once (node Whitelist + cooldown), only if the CT is running and not locked, max once per 60 min.\n**Automation must not:** start a stopped CT, restore a backup, act outside the whitelist, retry.\n**Everything else = critical Discord alert, a human steps in.**\nThe Proxmox token has only VM.Audit + VM.PowerMgmt on selected CTs, so restoring a backup is technically impossible.",
         "height": 200,
         "width": 520
       },
       "id": "cef1b92c-e030-4c3d-bc75-4e2e0ffde736",
-      "name": "Pravidla",
+      "name": "Rules",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
@@ -41,13 +41,13 @@
             {
               "id": "ab8c3c3f-d103-4c93-b131-f3d3c9a6227f",
               "name": "monitorId",
-              "value": "={{ $json.body.monitor?.id ?? 'neznamy' }}",
+              "value": "={{ $json.body.monitor?.id ?? 'unknown' }}",
               "type": "string"
             },
             {
               "id": "3ff99ab4-eedf-4635-b849-7f7c441aaa58",
               "name": "monitorName",
-              "value": "={{ $json.body.monitor?.name ?? 'neznámý' }}",
+              "value": "={{ $json.body.monitor?.name ?? 'unknown' }}",
               "type": "string"
             },
             {
@@ -100,7 +100,7 @@
         "options": {}
       },
       "id": "b299c225-45c2-427c-9b38-b30090494419",
-      "name": "Je DOWN?",
+      "name": "Is DOWN?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
@@ -110,7 +110,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// === JEDINÉ MÍSTO, kde se povoluje automatický zásah ===\n// klíč = ID monitoru v Uptime Kuma (číslo v URL /dashboard/ID)\nconst TARGETS = {\n  'MONITOR_ID_1': { vmid: 101, ctName: 'service-a', health: 'http://CT_ADDRESS/health' },\n};\nconst COOLDOWN_MIN = 60;   // max 1 automatický restart na monitor za tuto dobu\n\nconst d = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nsd.last = sd.last || {};\nconst now = Date.now();\nconst key = String(d.monitorId);\nconst t = TARGETS[key];\nlet decision, reason = '';\nif (!t) {\n  decision = 'ESKALACE';\n  reason = 'Monitor není na whitelistu, automat nesmí zasahovat.';\n} else {\n  const ageMin = (now - (sd.last[key] || 0)) / 60000;\n  if (ageMin < COOLDOWN_MIN) {\n    decision = 'ESKALACE';\n    reason = `Poslední auto-restart byl před ${Math.round(ageMin)} min (limit 1 za ${COOLDOWN_MIN} min). Hrozí smyčka, zasáhnout musí člověk.`;\n  } else {\n    decision = 'POKUS';\n    sd.last[key] = now;\n  }\n}\nreturn [{ json: { ...d, ...(t || {}), decision, reason } }];\n"
+        "jsCode": "// === THE ONLY PLACE where automatic action is allowed ===\n// key = monitor ID in Uptime Kuma (number in the URL /dashboard/ID)\nconst TARGETS = {\n  'MONITOR_ID_1': { vmid: 101, ctName: 'service-a', health: 'http://CT_ADDRESS/health' },\n};\nconst COOLDOWN_MIN = 60;   // max 1 automatic restart per monitor in this period\n\nconst d = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nsd.last = sd.last || {};\nconst now = Date.now();\nconst key = String(d.monitorId);\nconst t = TARGETS[key];\nlet decision, reason = '';\nif (!t) {\n  decision = 'ESCALATE';\n  reason = 'Monitor is not on the whitelist, automation must not act.';\n} else {\n  const ageMin = (now - (sd.last[key] || 0)) / 60000;\n  if (ageMin < COOLDOWN_MIN) {\n    decision = 'ESCALATE';\n    reason = `Last auto-restart was ${Math.round(ageMin)} min ago (limit 1 per ${COOLDOWN_MIN} min). Risk of a restart loop, a human must step in.`;\n  } else {\n    decision = 'ATTEMPT';\n    sd.last[key] = now;\n  }\n}\nreturn [{ json: { ...d, ...(t || {}), decision, reason } }];\n"
       },
       "id": "de14fe1b-9e0a-46d7-8d1f-ef9313cf86c1",
       "name": "Whitelist + cooldown",
@@ -133,7 +133,7 @@
           "conditions": [
             {
               "id": "9263dd19-ec22-4766-8024-2c0bf393b2c8",
-              "leftValue": "={{ $json.decision === 'POKUS' }}",
+              "leftValue": "={{ $json.decision === 'ATTEMPT' }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -147,7 +147,7 @@
         "options": {}
       },
       "id": "ad5a290f-8c23-44a8-b4ff-09153e65ddd1",
-      "name": "Smí zasáhnout automat?",
+      "name": "May automation act?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
@@ -202,7 +202,7 @@
         "options": {}
       },
       "id": "f96952cc-39ab-4ccd-94d3-3df618eabf6e",
-      "name": "CT běží a není zamčený?",
+      "name": "CT running and not locked?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
@@ -237,7 +237,7 @@
         "unit": "seconds"
       },
       "id": "a31d82fc-8a78-4195-8f0d-733491cbab83",
-      "name": "Počkat 90 s",
+      "name": "Wait 90 s",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
       "position": [
@@ -300,7 +300,7 @@
         "options": {}
       },
       "id": "90026bd2-b2b0-44a7-bf51-74dc75e2b4bd",
-      "name": "Zdravé?",
+      "name": "Healthy?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
@@ -311,7 +311,7 @@
     {
       "parameters": {
         "authentication": "webhook",
-        "content": "=✅ **Samoléčba: {{ $('Whitelist + cooldown').first().json.ctName }} (CT {{ $('Whitelist + cooldown').first().json.vmid }}) opět běží**\nMonitor: {{ $('Whitelist + cooldown').first().json.monitorName }}\nZásah: 1× reboot CT přes Proxmox API, healthcheck OK (HTTP {{ $json.statusCode }}).",
+        "content": "=✅ **Self-healing: {{ $('Whitelist + cooldown').first().json.ctName }} (CT {{ $('Whitelist + cooldown').first().json.vmid }}) is running again**\nMonitor: {{ $('Whitelist + cooldown').first().json.monitorName }}\nAction: 1× CT reboot via Proxmox API, healthcheck OK (HTTP {{ $json.statusCode }}).",
         "options": {}
       },
       "id": "b3db2215-8492-44cd-89a6-2ead45237aea",
@@ -330,7 +330,7 @@
             {
               "id": "587c6ac0-b3b4-40b5-91fc-ec9ec1e77e95",
               "name": "title",
-              "value": "Automat nezasahuje",
+              "value": "Automation does not act",
               "type": "string"
             },
             {
@@ -344,7 +344,7 @@
         "options": {}
       },
       "id": "ca06976d-9180-4325-bca6-6c4a00eb3404",
-      "name": "Důvod: mimo automat",
+      "name": "Reason: not automated",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
@@ -359,13 +359,13 @@
             {
               "id": "b5ab94a4-8165-448f-8713-0fc207c5329f",
               "name": "title",
-              "value": "CT neběží, je zamčený nebo Proxmox API neodpovídá",
+              "value": "CT is stopped, locked or the Proxmox API is not responding",
               "type": "string"
             },
             {
               "id": "1657d444-50e8-4bcc-9e69-4479a45165bd",
               "name": "detail",
-              "value": "=Stav: {{ $json.data?.status ?? 'API nedostupné' }}, lock: {{ $json.data?.lock ?? 'žádný' }}. Automat CT sám nestartuje (může jít o údržbu nebo vypínání z UPS). Štítky CT: {{ $json.data?.tags ?? 'žádné' }} (štítek udrzba = zásah automatu je vypnutý).",
+              "value": "=State: {{ $json.data?.status ?? 'API unavailable' }}, lock: {{ $json.data?.lock ?? 'none' }}. Automation never starts a CT by itself (it may be maintenance or a UPS shutdown). CT tags: {{ $json.data?.tags ?? 'none' }} (tag udrzba = automation is switched off).",
               "type": "string"
             }
           ]
@@ -373,7 +373,7 @@
         "options": {}
       },
       "id": "7af6fb48-c612-47ce-add8-7ac7b726dbb6",
-      "name": "Důvod: CT neběží/zamčený",
+      "name": "Reason: CT stopped/locked",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
@@ -388,13 +388,13 @@
             {
               "id": "bd86b0ac-4747-4fe5-9670-f7ce8d0ef481",
               "name": "title",
-              "value": "Po restartu služba stále neodpovídá",
+              "value": "Service still not responding after restart",
               "type": "string"
             },
             {
               "id": "62b754ad-4d33-4ecf-b082-46159127a114",
               "name": "detail",
-              "value": "=Healthcheck {{ $('Whitelist + cooldown').first().json.health }} → {{ $json.statusCode ?? ($json.error?.message ?? 'bez odpovědi') }}. Odpověď rebootu: {{ $('PVE reboot CT').first().json.data ?? $('PVE reboot CT').first().json.error?.message ?? '?' }}. Další pokus automat NEDĚLÁ. Zálohu neobnovovat naslepo: nejdřív pct enter {{ $('Whitelist + cooldown').first().json.vmid }}, journalctl -xe, stav disku/ZFS.",
+              "value": "=Healthcheck {{ $('Whitelist + cooldown').first().json.health }} → {{ $json.statusCode ?? ($json.error?.message ?? 'no response') }}. Reboot response: {{ $('PVE reboot CT').first().json.data ?? $('PVE reboot CT').first().json.error?.message ?? '?' }}. Automation does NOT retry. Do not restore a backup blindly: first pct enter {{ $('Whitelist + cooldown').first().json.vmid }}, journalctl -xe, disk/ZFS state.",
               "type": "string"
             }
           ]
@@ -402,7 +402,7 @@
         "options": {}
       },
       "id": "12e021a5-31c5-467e-a913-8657c5269923",
-      "name": "Důvod: healthcheck selhal",
+      "name": "Reason: healthcheck failed",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
@@ -413,11 +413,11 @@
     {
       "parameters": {
         "authentication": "webhook",
-        "content": "=🚨 **KRITICKÉ – nutný zásah člověka**\n**{{ $json.title }}**\nMonitor: {{ $('Parse Kuma').first().json.monitorName }} (#{{ $('Parse Kuma').first().json.monitorId }})\n{{ $json.detail }}\n\nDo seznam úkolů:\n`- [ ] {{ $now.toFormat('yyyy-MM-dd HH:mm') }} {{ $('Parse Kuma').first().json.monitorName }}: {{ $json.title }}`",
+        "content": "=🚨 **CRITICAL – human action required**\n**{{ $json.title }}**\nMonitor: {{ $('Parse Kuma').first().json.monitorName }} (#{{ $('Parse Kuma').first().json.monitorId }})\n{{ $json.detail }}\n\nAdd to the task list:\n`- [ ] {{ $now.toFormat('yyyy-MM-dd HH:mm') }} {{ $('Parse Kuma').first().json.monitorName }}: {{ $json.title }}`",
         "options": {}
       },
       "id": "3b39f20c-0fa2-458f-b757-8d731a8163d0",
-      "name": "Discord KRITICKÝ",
+      "name": "Discord CRITICAL",
       "type": "n8n-nodes-base.discord",
       "typeVersion": 2,
       "position": [
@@ -442,14 +442,14 @@
       "main": [
         [
           {
-            "node": "Je DOWN?",
+            "node": "Is DOWN?",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Je DOWN?": {
+    "Is DOWN?": {
       "main": [
         [
           {
@@ -465,14 +465,14 @@
       "main": [
         [
           {
-            "node": "Smí zasáhnout automat?",
+            "node": "May automation act?",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Smí zasáhnout automat?": {
+    "May automation act?": {
       "main": [
         [
           {
@@ -483,7 +483,7 @@
         ],
         [
           {
-            "node": "Důvod: mimo automat",
+            "node": "Reason: not automated",
             "type": "main",
             "index": 0
           }
@@ -494,14 +494,14 @@
       "main": [
         [
           {
-            "node": "CT běží a není zamčený?",
+            "node": "CT running and not locked?",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "CT běží a není zamčený?": {
+    "CT running and not locked?": {
       "main": [
         [
           {
@@ -512,7 +512,7 @@
         ],
         [
           {
-            "node": "Důvod: CT neběží/zamčený",
+            "node": "Reason: CT stopped/locked",
             "type": "main",
             "index": 0
           }
@@ -523,14 +523,14 @@
       "main": [
         [
           {
-            "node": "Počkat 90 s",
+            "node": "Wait 90 s",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Počkat 90 s": {
+    "Wait 90 s": {
       "main": [
         [
           {
@@ -545,14 +545,14 @@
       "main": [
         [
           {
-            "node": "Zdravé?",
+            "node": "Healthy?",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Zdravé?": {
+    "Healthy?": {
       "main": [
         [
           {
@@ -563,40 +563,40 @@
         ],
         [
           {
-            "node": "Důvod: healthcheck selhal",
+            "node": "Reason: healthcheck failed",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Důvod: mimo automat": {
+    "Reason: not automated": {
       "main": [
         [
           {
-            "node": "Discord KRITICKÝ",
+            "node": "Discord CRITICAL",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Důvod: CT neběží/zamčený": {
+    "Reason: CT stopped/locked": {
       "main": [
         [
           {
-            "node": "Discord KRITICKÝ",
+            "node": "Discord CRITICAL",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Důvod: healthcheck selhal": {
+    "Reason: healthcheck failed": {
       "main": [
         [
           {
-            "node": "Discord KRITICKÝ",
+            "node": "Discord CRITICAL",
             "type": "main",
             "index": 0
           }
