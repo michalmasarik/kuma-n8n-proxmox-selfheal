@@ -1,0 +1,614 @@
+{
+  "name": "Samoléčba CT (Uptime Kuma → Proxmox → Discord)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Samoléčba CT přes Uptime Kuma\n**Automat smí:** 1× reboot CT z whitelistu (uzel Whitelist + cooldown), jen když CT běží a není zamčený, max 1× za 60 min.\n**Automat nesmí:** startovat zastavený CT, obnovovat zálohu, zasahovat mimo whitelist, opakovat pokus.\n**Vše ostatní = kritický alert na Discord, zasahuje člověk.**\nPrávo tokenu v Proxmoxu je jen VM.Audit + VM.PowerMgmt na vybraná CT, obnova ze zálohy technicky nejde.",
+        "height": 200,
+        "width": 520
+      },
+      "id": "cef1b92c-e030-4c3d-bc75-4e2e0ffde736",
+      "name": "Pravidla",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "selfheal-kuma",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "b02ee82e-a978-4060-a95d-8ef968cb26a3",
+      "name": "Kuma webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "0ff04e15-5d4f-4096-b30a-1281f1d8c430"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ab8c3c3f-d103-4c93-b131-f3d3c9a6227f",
+              "name": "monitorId",
+              "value": "={{ $json.body.monitor?.id ?? 'neznamy' }}",
+              "type": "string"
+            },
+            {
+              "id": "3ff99ab4-eedf-4635-b849-7f7c441aaa58",
+              "name": "monitorName",
+              "value": "={{ $json.body.monitor?.name ?? 'neznámý' }}",
+              "type": "string"
+            },
+            {
+              "id": "9befaa93-65aa-4377-a4fd-1ca4832241d1",
+              "name": "status",
+              "value": "={{ $json.body.heartbeat?.status ?? -1 }}",
+              "type": "number"
+            },
+            {
+              "id": "802af282-90b3-49f4-8c0f-3c61023be618",
+              "name": "msg",
+              "value": "={{ $json.body.msg ?? '' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "101ddd3f-11e3-4400-bb52-ed03ce68fa79",
+      "name": "Parse Kuma",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "90e08b90-b894-4029-bfbd-ba5ec23d590e",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b299c225-45c2-427c-9b38-b30090494419",
+      "name": "Je DOWN?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// === JEDINÉ MÍSTO, kde se povoluje automatický zásah ===\n// klíč = ID monitoru v Uptime Kuma (číslo v URL /dashboard/ID)\nconst TARGETS = {\n  'MONITOR_ID_1': { vmid: 101, ctName: 'service-a', health: 'http://CT_ADDRESS/health' },\n};\nconst COOLDOWN_MIN = 60;   // max 1 automatický restart na monitor za tuto dobu\n\nconst d = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nsd.last = sd.last || {};\nconst now = Date.now();\nconst key = String(d.monitorId);\nconst t = TARGETS[key];\nlet decision, reason = '';\nif (!t) {\n  decision = 'ESKALACE';\n  reason = 'Monitor není na whitelistu, automat nesmí zasahovat.';\n} else {\n  const ageMin = (now - (sd.last[key] || 0)) / 60000;\n  if (ageMin < COOLDOWN_MIN) {\n    decision = 'ESKALACE';\n    reason = `Poslední auto-restart byl před ${Math.round(ageMin)} min (limit 1 za ${COOLDOWN_MIN} min). Hrozí smyčka, zasáhnout musí člověk.`;\n  } else {\n    decision = 'POKUS';\n    sd.last[key] = now;\n  }\n}\nreturn [{ json: { ...d, ...(t || {}), decision, reason } }];\n"
+      },
+      "id": "de14fe1b-9e0a-46d7-8d1f-ef9313cf86c1",
+      "name": "Whitelist + cooldown",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9263dd19-ec22-4766-8024-2c0bf393b2c8",
+              "leftValue": "={{ $json.decision === 'POKUS' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ad5a290f-8c23-44a8-b4ff-09153e65ddd1",
+      "name": "Smí zasáhnout automat?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Whitelist + cooldown').first().json.vmid }}/status/current",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 10000
+        }
+      },
+      "id": "8bec3fd8-8c98-4b7d-b135-c5d69d959fe3",
+      "name": "PVE stav CT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5f37db49-9603-4d1b-9d8b-4349c163f492",
+              "leftValue": "={{ $json.data?.status === 'running' && !$json.data?.lock  && !String($json.data?.tags || '').split(/[;,]/).includes('udrzba') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f96952cc-39ab-4ccd-94d3-3df618eabf6e",
+      "name": "CT běží a není zamčený?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Whitelist + cooldown').first().json.vmid }}/status/reboot",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 15000
+        }
+      },
+      "id": "197012b9-0bc1-4cf5-a154-92025b19a44c",
+      "name": "PVE reboot CT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "amount": 90,
+        "unit": "seconds"
+      },
+      "id": "a31d82fc-8a78-4195-8f0d-733491cbab83",
+      "name": "Počkat 90 s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        0
+      ],
+      "webhookId": "08639434-6a0d-45ea-8670-2f43ed4b573a"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "authentication": "none",
+        "url": "={{ $('Whitelist + cooldown').first().json.health }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "2baa5ce9-fbfc-4d9e-baf5-94e338c34e61",
+      "name": "Healthcheck",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 15000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5ae062c6-39fa-4a17-99ce-6edea473aea9",
+              "leftValue": "={{ Number($json.statusCode) > 0 && Number($json.statusCode) < 500 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "90026bd2-b2b0-44a7-bf51-74dc75e2b4bd",
+      "name": "Zdravé?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "webhook",
+        "content": "=✅ **Samoléčba: {{ $('Whitelist + cooldown').first().json.ctName }} (CT {{ $('Whitelist + cooldown').first().json.vmid }}) opět běží**\nMonitor: {{ $('Whitelist + cooldown').first().json.monitorName }}\nZásah: 1× reboot CT přes Proxmox API, healthcheck OK (HTTP {{ $json.statusCode }}).",
+        "options": {}
+      },
+      "id": "b3db2215-8492-44cd-89a6-2ead45237aea",
+      "name": "Discord OK (info)",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "587c6ac0-b3b4-40b5-91fc-ec9ec1e77e95",
+              "name": "title",
+              "value": "Automat nezasahuje",
+              "type": "string"
+            },
+            {
+              "id": "4276853d-cbae-4ce4-880a-7d22832a4998",
+              "name": "detail",
+              "value": "={{ $json.reason }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ca06976d-9180-4325-bca6-6c4a00eb3404",
+      "name": "Důvod: mimo automat",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "b5ab94a4-8165-448f-8713-0fc207c5329f",
+              "name": "title",
+              "value": "CT neběží, je zamčený nebo Proxmox API neodpovídá",
+              "type": "string"
+            },
+            {
+              "id": "1657d444-50e8-4bcc-9e69-4479a45165bd",
+              "name": "detail",
+              "value": "=Stav: {{ $json.data?.status ?? 'API nedostupné' }}, lock: {{ $json.data?.lock ?? 'žádný' }}. Automat CT sám nestartuje (může jít o údržbu nebo vypínání z UPS). Štítky CT: {{ $json.data?.tags ?? 'žádné' }} (štítek udrzba = zásah automatu je vypnutý).",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "7af6fb48-c612-47ce-add8-7ac7b726dbb6",
+      "name": "Důvod: CT neběží/zamčený",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1540,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "bd86b0ac-4747-4fe5-9670-f7ce8d0ef481",
+              "name": "title",
+              "value": "Po restartu služba stále neodpovídá",
+              "type": "string"
+            },
+            {
+              "id": "62b754ad-4d33-4ecf-b082-46159127a114",
+              "name": "detail",
+              "value": "=Healthcheck {{ $('Whitelist + cooldown').first().json.health }} → {{ $json.statusCode ?? ($json.error?.message ?? 'bez odpovědi') }}. Odpověď rebootu: {{ $('PVE reboot CT').first().json.data ?? $('PVE reboot CT').first().json.error?.message ?? '?' }}. Další pokus automat NEDĚLÁ. Zálohu neobnovovat naslepo: nejdřív pct enter {{ $('Whitelist + cooldown').first().json.vmid }}, journalctl -xe, stav disku/ZFS.",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "12e021a5-31c5-467e-a913-8657c5269923",
+      "name": "Důvod: healthcheck selhal",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "webhook",
+        "content": "=🚨 **KRITICKÉ – nutný zásah člověka**\n**{{ $json.title }}**\nMonitor: {{ $('Parse Kuma').first().json.monitorName }} (#{{ $('Parse Kuma').first().json.monitorId }})\n{{ $json.detail }}\n\nDo seznam úkolů:\n`- [ ] {{ $now.toFormat('yyyy-MM-dd HH:mm') }} {{ $('Parse Kuma').first().json.monitorName }}: {{ $json.title }}`",
+        "options": {}
+      },
+      "id": "3b39f20c-0fa2-458f-b757-8d731a8163d0",
+      "name": "Discord KRITICKÝ",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        2700,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Kuma webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Kuma",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Kuma": {
+      "main": [
+        [
+          {
+            "node": "Je DOWN?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Je DOWN?": {
+      "main": [
+        [
+          {
+            "node": "Whitelist + cooldown",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Whitelist + cooldown": {
+      "main": [
+        [
+          {
+            "node": "Smí zasáhnout automat?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Smí zasáhnout automat?": {
+      "main": [
+        [
+          {
+            "node": "PVE stav CT",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Důvod: mimo automat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PVE stav CT": {
+      "main": [
+        [
+          {
+            "node": "CT běží a není zamčený?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CT běží a není zamčený?": {
+      "main": [
+        [
+          {
+            "node": "PVE reboot CT",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Důvod: CT neběží/zamčený",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PVE reboot CT": {
+      "main": [
+        [
+          {
+            "node": "Počkat 90 s",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Počkat 90 s": {
+      "main": [
+        [
+          {
+            "node": "Healthcheck",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Healthcheck": {
+      "main": [
+        [
+          {
+            "node": "Zdravé?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Zdravé?": {
+      "main": [
+        [
+          {
+            "node": "Discord OK (info)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Důvod: healthcheck selhal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Důvod: mimo automat": {
+      "main": [
+        [
+          {
+            "node": "Discord KRITICKÝ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Důvod: CT neběží/zamčený": {
+      "main": [
+        [
+          {
+            "node": "Discord KRITICKÝ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Důvod: healthcheck selhal": {
+      "main": [
+        [
+          {
+            "node": "Discord KRITICKÝ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Prague"
+  },
+  "pinData": {},
+  "tags": []
+}
