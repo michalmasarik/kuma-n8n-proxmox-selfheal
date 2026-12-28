@@ -9,7 +9,7 @@ Malý automat, který se pokusí **bezpečně** opravit spadlou službu v LXC ko
 1. **Uptime Kuma** hlídá službu a při výpadku (DOWN) pošle webhook do n8n.
 2. **n8n** ověří token v hlavičce a rozhodne, jestli smí zasáhnout.
 3. Smí-li, přes **Proxmox API** udělá jeden restart (reboot) kontejneru.
-U služeb s `precheck` se před restartem ověří, jestli už neodpovídají; pokud ano, nic se nerestartuje. Jinak počká, znovu ověří službu (healthcheck) a výsledek pošle na **Discord**.
+4. U služeb s `precheck` se před restartem ověří, jestli už neodpovídají; pokud ano, nic se nerestartuje. Jinak počká, znovu ověří službu (healthcheck) a výsledek pošle na **Discord**.
 5. Cokoliv neočekávaného = **kritický alert pro člověka**, automat nic dalšího nedělá.
 
 ```
