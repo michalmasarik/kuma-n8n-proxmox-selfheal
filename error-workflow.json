@@ -1,0 +1,57 @@
+{
+  "name": "Self-healing CT – workflow error (Discord)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "3f78c9ba-cfe6-42b6-bfdf-c4e1c5f17e3c",
+      "name": "Workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "notes": "Runs when the self-healing workflow fails.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "authentication": "webhook",
+        "content": "=🚨 **The self-healing workflow itself failed – nothing is being healed now**\nNode: {{ $json.execution?.lastNodeExecuted ?? 'unknown' }}\nError: {{ String($json.execution?.error?.message ?? $json.trigger?.error?.message ?? 'unknown').slice(0,500) }}\n{{ $json.execution?.url ?? '' }}",
+        "options": {}
+      },
+      "id": "aa3824d3-4843-4376-b8ff-a0ab83b70e2f",
+      "name": "Discord error",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "notes": "Sends the failed node and error to Discord.",
+      "notesInFlow": true
+    }
+  ],
+  "connections": {
+    "Workflow error": {
+      "main": [
+        [
+          {
+            "node": "Discord error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": []
+}

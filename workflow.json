@@ -3,17 +3,17 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Container self-healing via Uptime Kuma\n**Automation may:** reboot a whitelisted CT once (node Whitelist + cooldown), only if the CT is running and not locked, max once per 60 min.\n**Automation must not:** start a stopped CT, restore a backup, act outside the whitelist, retry.\n**Everything else = critical Discord alert, a human steps in.**\nThe Proxmox token has only VM.Audit + VM.PowerMgmt on selected CTs, so restoring a backup is technically impossible.",
+        "content": "## Container self-healing via Uptime Kuma\n**Automation may:** reboot a whitelisted CT once (node Whitelist + cooldown), only if it is running and not locked, max once per 60 min. With precheck it first tests whether the service already responds.\n**Automation must not:** start a stopped CT, restore a backup on its own, act outside the whitelist, retry.\n**Everything else = critical Discord alert, a human steps in.**\nThe self-healing token has only VM.Audit + VM.PowerMgmt on selected CTs. If the restart does not help, a restore from the NAS is offered (separate workflow and token, only after confirmation).",
         "height": 200,
         "width": 520
       },
-      "id": "cef1b92c-e030-4c3d-bc75-4e2e0ffde736",
+      "id": "90dc382f-f859-49a6-92f7-035937605956",
       "name": "Rules",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        0,
-        -260
+        -680,
+        -140
       ]
     },
     {
@@ -21,10 +21,9 @@
         "httpMethod": "POST",
         "path": "selfheal-kuma",
         "authentication": "headerAuth",
-        "responseMode": "onReceived",
         "options": {}
       },
-      "id": "b02ee82e-a978-4060-a95d-8ef968cb26a3",
+      "id": "e2f44ea9-173a-4cfd-8972-a6c631c41241",
       "name": "Kuma webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
@@ -32,32 +31,33 @@
         0,
         0
       ],
-      "webhookId": "0ff04e15-5d4f-4096-b30a-1281f1d8c430"
+      "notes": "Receives the Uptime Kuma alert (header auth).",
+      "notesInFlow": true
     },
     {
       "parameters": {
         "assignments": {
           "assignments": [
             {
-              "id": "ab8c3c3f-d103-4c93-b131-f3d3c9a6227f",
+              "id": "b30ba4b0-4350-42e7-8813-03cc2f03a4ba",
               "name": "monitorId",
               "value": "={{ $json.body.monitor?.id ?? 'unknown' }}",
               "type": "string"
             },
             {
-              "id": "3ff99ab4-eedf-4635-b849-7f7c441aaa58",
+              "id": "cdc0c351-15eb-47bf-8dfe-1ef6a9279291",
               "name": "monitorName",
               "value": "={{ $json.body.monitor?.name ?? 'unknown' }}",
               "type": "string"
             },
             {
-              "id": "9befaa93-65aa-4377-a4fd-1ca4832241d1",
+              "id": "662ae324-6b27-4589-aa40-dc41fc90e9b4",
               "name": "status",
               "value": "={{ $json.body.heartbeat?.status ?? -1 }}",
               "type": "number"
             },
             {
-              "id": "802af282-90b3-49f4-8c0f-3c61023be618",
+              "id": "6a4935ef-1873-4b62-a2cd-c529c3d0b723",
               "name": "msg",
               "value": "={{ $json.body.msg ?? '' }}",
               "type": "string"
@@ -66,14 +66,16 @@
         },
         "options": {}
       },
-      "id": "101ddd3f-11e3-4400-bb52-ed03ce68fa79",
+      "id": "af332b4f-7d05-4f3d-9151-ac0421bf964c",
       "name": "Parse Kuma",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        220,
+        300,
         0
-      ]
+      ],
+      "notes": "Extracts monitor ID, name, status and message.",
+      "notesInFlow": true
     },
     {
       "parameters": {
@@ -86,7 +88,7 @@
           },
           "conditions": [
             {
-              "id": "90e08b90-b894-4029-bfbd-ba5ec23d590e",
+              "id": "12009cdf-f080-4fcd-9124-6bf1ff5a5d14",
               "leftValue": "={{ $json.status }}",
               "rightValue": 0,
               "operator": {
@@ -99,27 +101,31 @@
         },
         "options": {}
       },
-      "id": "b299c225-45c2-427c-9b38-b30090494419",
+      "id": "a5b26217-4112-4d3b-94c3-096a1de8d52f",
       "name": "Is DOWN?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        440,
+        600,
         0
-      ]
+      ],
+      "notes": "Continues only on DOWN (status 0).",
+      "notesInFlow": true
     },
     {
       "parameters": {
-        "jsCode": "// === THE ONLY PLACE where automatic action is allowed ===\n// key = monitor ID in Uptime Kuma (number in the URL /dashboard/ID)\nconst TARGETS = {\n  'MONITOR_ID_1': { vmid: 101, ctName: 'service-a', health: 'http://CT_ADDRESS/health' },\n};\nconst COOLDOWN_MIN = 60;   // max 1 automatic restart per monitor in this period\n\nconst d = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nsd.last = sd.last || {};\nconst now = Date.now();\nconst key = String(d.monitorId);\nconst t = TARGETS[key];\nlet decision, reason = '';\nif (!t) {\n  decision = 'ESCALATE';\n  reason = 'Monitor is not on the whitelist, automation must not act.';\n} else {\n  const ageMin = (now - (sd.last[key] || 0)) / 60000;\n  if (ageMin < COOLDOWN_MIN) {\n    decision = 'ESCALATE';\n    reason = `Last auto-restart was ${Math.round(ageMin)} min ago (limit 1 per ${COOLDOWN_MIN} min). Risk of a restart loop, a human must step in.`;\n  } else {\n    decision = 'ATTEMPT';\n    sd.last[key] = now;\n  }\n}\nreturn [{ json: { ...d, ...(t || {}), decision, reason } }];\n"
+        "jsCode": "// === THE ONLY PLACE where automatic action is allowed ===\n// key = monitor ID in Uptime Kuma (number in the URL /dashboard/ID)\nconst TARGETS = {\n  'MONITOR_ID_1': { vmid: 101, ctName: 'service-a', health: 'http://CT_ADDRESS/health', precheck: true },\n  // precheck: skip the reboot if the service already responds\n  // okExtra: [404] = extra HTTP codes that count as healthy\n};\nconst COOLDOWN_MIN = 60;   // max 1 automatic restart per monitor in this period\n\nconst d = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nsd.last = sd.last || {};\nconst now = Date.now();\nconst key = String(d.monitorId);\nconst t = TARGETS[key];\nlet decision, reason = '';\nif (!t) {\n  decision = 'ESCALATE';\n  reason = 'Monitor is not on the whitelist, automation must not act.';\n} else {\n  const ageMin = (now - (sd.last[key] || 0)) / 60000;\n  if (ageMin < COOLDOWN_MIN) {\n    decision = 'ESCALATE';\n    reason = `Last auto-restart was ${Math.round(ageMin)} min ago (limit 1 per ${COOLDOWN_MIN} min). Risk of a restart loop, a human must step in.`;\n  } else {\n    decision = 'ATTEMPT';\n    // the time is saved in the \"Save cooldown\" node right before the reboot\n  }\n}\nreturn [{ json: { ...d, ...(t || {}), decision, reason } }];\n"
       },
-      "id": "de14fe1b-9e0a-46d7-8d1f-ef9313cf86c1",
+      "id": "a2fc7f9f-0027-4d52-8272-91f87e2db23c",
       "name": "Whitelist + cooldown",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        660,
+        900,
         0
-      ]
+      ],
+      "notes": "CTs the automation may reboot. Max once per 60 min.",
+      "notesInFlow": true
     },
     {
       "parameters": {
@@ -132,7 +138,7 @@
           },
           "conditions": [
             {
-              "id": "9263dd19-ec22-4766-8024-2c0bf393b2c8",
+              "id": "2e3e9021-74db-4c7d-bdf9-5dfd31901b9a",
               "leftValue": "={{ $json.decision === 'ATTEMPT' }}",
               "rightValue": "",
               "operator": {
@@ -146,35 +152,38 @@
         },
         "options": {}
       },
-      "id": "ad5a290f-8c23-44a8-b4ff-09153e65ddd1",
+      "id": "3a017655-ae2a-469d-bb0a-bd8d4bca303e",
       "name": "May automation act?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        880,
+        1200,
         0
-      ]
+      ],
+      "notes": "Yes = try to fix. No = alert a human.",
+      "notesInFlow": true
     },
     {
       "parameters": {
-        "method": "GET",
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Whitelist + cooldown').first().json.vmid }}/status/current",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
-        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Whitelist + cooldown').first().json.vmid }}/status/current",
         "options": {
           "allowUnauthorizedCerts": true,
           "timeout": 10000
         }
       },
-      "id": "8bec3fd8-8c98-4b7d-b135-c5d69d959fe3",
-      "name": "PVE stav CT",
+      "id": "b79b18f4-55d5-41e9-a20b-d942c632853f",
+      "name": "PVE CT status",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1100,
-        0
+        0,
+        360
       ],
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Reads CT state, lock and tags from Proxmox.",
+      "notesInFlow": true
     },
     {
       "parameters": {
@@ -187,7 +196,7 @@
           },
           "conditions": [
             {
-              "id": "5f37db49-9603-4d1b-9d8b-4349c163f492",
+              "id": "f0a4e8c1-f5c6-49be-836c-dfcd80656b3b",
               "leftValue": "={{ $json.data?.status === 'running' && !$json.data?.lock  && !String($json.data?.tags || '').split(/[;,]/).includes('udrzba') }}",
               "rightValue": "",
               "operator": {
@@ -201,14 +210,16 @@
         },
         "options": {}
       },
-      "id": "f96952cc-39ab-4ccd-94d3-3df618eabf6e",
+      "id": "1d7fb550-4299-4b7b-a0a4-7fc9f9beec33",
       "name": "CT running and not locked?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        1320,
-        0
-      ]
+        300,
+        360
+      ],
+      "notes": "Stopped, locked or tagged \"udrzba\" = do not act.",
+      "notesInFlow": true
     },
     {
       "parameters": {
@@ -221,58 +232,60 @@
           "timeout": 15000
         }
       },
-      "id": "197012b9-0bc1-4cf5-a154-92025b19a44c",
+      "id": "e5ad7715-f28d-4db6-bab0-d6056fb5b208",
       "name": "PVE reboot CT",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1540,
-        0
+        300,
+        720
       ],
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Reboots the CT via Proxmox API.",
+      "notesInFlow": true
     },
     {
       "parameters": {
-        "amount": 90,
-        "unit": "seconds"
+        "amount": 90
       },
-      "id": "a31d82fc-8a78-4195-8f0d-733491cbab83",
+      "id": "5e5e0240-b977-4a46-8bc6-5eba1e4aca95",
       "name": "Wait 90 s",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
       "position": [
-        1760,
-        0
+        600,
+        720
       ],
-      "webhookId": "08639434-6a0d-45ea-8670-2f43ed4b573a"
+      "notes": "Time for the service to come up.",
+      "notesInFlow": true
     },
     {
       "parameters": {
-        "method": "GET",
-        "authentication": "none",
         "url": "={{ $('Whitelist + cooldown').first().json.health }}",
         "options": {
-          "timeout": 10000,
           "response": {
             "response": {
               "fullResponse": true,
               "neverError": true
             }
-          }
+          },
+          "timeout": 10000
         }
       },
-      "id": "2baa5ce9-fbfc-4d9e-baf5-94e338c34e61",
+      "id": "3858e076-7a65-4a13-965f-f558864cde43",
       "name": "Healthcheck",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1980,
-        0
+        0,
+        1080
       ],
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 15000,
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Checks the service after the reboot.",
+      "notesInFlow": true
     },
     {
       "parameters": {
@@ -285,8 +298,8 @@
           },
           "conditions": [
             {
-              "id": "5ae062c6-39fa-4a17-99ce-6edea473aea9",
-              "leftValue": "={{ Number($json.statusCode) > 0 && Number($json.statusCode) < 500 }}",
+              "id": "deadfd27-c1cb-472d-b5f5-411da7ff4633",
+              "leftValue": "={{ (Number($json.statusCode) >= 200 && Number($json.statusCode) < 400) || ($('Whitelist + cooldown').first().json.okExtra || []).includes(Number($json.statusCode)) }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -299,14 +312,16 @@
         },
         "options": {}
       },
-      "id": "90026bd2-b2b0-44a7-bf51-74dc75e2b4bd",
+      "id": "3156c184-46df-4e0a-b966-9cd2e239ef22",
       "name": "Healthy?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        2200,
-        0
-      ]
+        300,
+        1080
+      ],
+      "notes": "HTTP 200–399 (or okExtra) = healthy.",
+      "notesInFlow": true
     },
     {
       "parameters": {
@@ -314,27 +329,32 @@
         "content": "=✅ **Self-healing: {{ $('Whitelist + cooldown').first().json.ctName }} (CT {{ $('Whitelist + cooldown').first().json.vmid }}) is running again**\nMonitor: {{ $('Whitelist + cooldown').first().json.monitorName }}\nAction: 1× CT reboot via Proxmox API, healthcheck OK (HTTP {{ $json.statusCode }}).",
         "options": {}
       },
-      "id": "b3db2215-8492-44cd-89a6-2ead45237aea",
+      "id": "4dd6663a-3269-4a91-a033-1adaa7ea853d",
       "name": "Discord OK (info)",
       "type": "n8n-nodes-base.discord",
       "typeVersion": 2,
       "position": [
-        2420,
-        -100
-      ]
+        600,
+        1080
+      ],
+      "notes": "Info: the restart helped.",
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
     },
     {
       "parameters": {
         "assignments": {
           "assignments": [
             {
-              "id": "587c6ac0-b3b4-40b5-91fc-ec9ec1e77e95",
+              "id": "9eb366f6-bd0d-49a2-a4c4-980a768ee5aa",
               "name": "title",
               "value": "Automation does not act",
               "type": "string"
             },
             {
-              "id": "4276853d-cbae-4ce4-880a-7d22832a4998",
+              "id": "f5e71ac2-aaaf-4417-941b-633eacc80cc1",
               "name": "detail",
               "value": "={{ $json.reason }}",
               "type": "string"
@@ -343,27 +363,29 @@
         },
         "options": {}
       },
-      "id": "ca06976d-9180-4325-bca6-6c4a00eb3404",
+      "id": "9cd6975e-94f2-4427-b377-bd143708a7e6",
       "name": "Reason: not automated",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        1100,
-        300
-      ]
+        1800,
+        0
+      ],
+      "notes": "Alert text: not whitelisted or in cooldown.",
+      "notesInFlow": true
     },
     {
       "parameters": {
         "assignments": {
           "assignments": [
             {
-              "id": "b5ab94a4-8165-448f-8713-0fc207c5329f",
+              "id": "55fdeacc-1fb4-4a3f-84a9-9234a659234f",
               "name": "title",
               "value": "CT is stopped, locked or the Proxmox API is not responding",
               "type": "string"
             },
             {
-              "id": "1657d444-50e8-4bcc-9e69-4479a45165bd",
+              "id": "8e8f870f-3f6e-4c3c-b9c7-ea53d5a7389b",
               "name": "detail",
               "value": "=State: {{ $json.data?.status ?? 'API unavailable' }}, lock: {{ $json.data?.lock ?? 'none' }}. Automation never starts a CT by itself (it may be maintenance or a UPS shutdown). CT tags: {{ $json.data?.tags ?? 'none' }} (tag udrzba = automation is switched off).",
               "type": "string"
@@ -372,27 +394,29 @@
         },
         "options": {}
       },
-      "id": "7af6fb48-c612-47ce-add8-7ac7b726dbb6",
+      "id": "ec0dabdd-114e-471d-ac10-582fa9525d2b",
       "name": "Reason: CT stopped/locked",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        1540,
-        300
-      ]
+        1800,
+        360
+      ],
+      "notes": "Alert text: stopped, locked, in maintenance or API down.",
+      "notesInFlow": true
     },
     {
       "parameters": {
         "assignments": {
           "assignments": [
             {
-              "id": "bd86b0ac-4747-4fe5-9670-f7ce8d0ef481",
+              "id": "84c75231-21bc-468b-9497-7a0aa76e7dd8",
               "name": "title",
               "value": "Service still not responding after restart",
               "type": "string"
             },
             {
-              "id": "62b754ad-4d33-4ecf-b082-46159127a114",
+              "id": "e4fd909f-23d9-48c1-b8e4-98e979ec75d8",
               "name": "detail",
               "value": "=Healthcheck {{ $('Whitelist + cooldown').first().json.health }} → {{ $json.statusCode ?? ($json.error?.message ?? 'no response') }}. Reboot response: {{ $('PVE reboot CT').first().json.data ?? $('PVE reboot CT').first().json.error?.message ?? '?' }}. Automation does NOT retry. Do not restore a backup blindly: first pct enter {{ $('Whitelist + cooldown').first().json.vmid }}, journalctl -xe, disk/ZFS state.",
               "type": "string"
@@ -401,14 +425,16 @@
         },
         "options": {}
       },
-      "id": "12e021a5-31c5-467e-a913-8657c5269923",
+      "id": "e9886c87-f840-4073-9eef-14481eec3a37",
       "name": "Reason: healthcheck failed",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        2420,
-        300
-      ]
+        1800,
+        1080
+      ],
+      "notes": "Alert text: the restart did not help.",
+      "notesInFlow": true
     },
     {
       "parameters": {
@@ -416,14 +442,255 @@
         "content": "=🚨 **CRITICAL – human action required**\n**{{ $json.title }}**\nMonitor: {{ $('Parse Kuma').first().json.monitorName }} (#{{ $('Parse Kuma').first().json.monitorId }})\n{{ $json.detail }}\n\nAdd to the task list:\n`- [ ] {{ $now.toFormat('yyyy-MM-dd HH:mm') }} {{ $('Parse Kuma').first().json.monitorName }}: {{ $json.title }}`",
         "options": {}
       },
-      "id": "3b39f20c-0fa2-458f-b757-8d731a8163d0",
+      "id": "8ccb394f-d0ff-4735-8fe5-a73cd998c031",
       "name": "Discord CRITICAL",
       "type": "n8n-nodes-base.discord",
       "typeVersion": 2,
       "position": [
-        2700,
-        300
-      ]
+        2100,
+        360
+      ],
+      "notes": "Alert: human action required.",
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Whitelist + cooldown').first().json.health }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "id": "9ffa9685-0fd1-4376-a443-7b8ff308a5f2",
+      "name": "Healthcheck before reboot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        360
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 15000,
+      "onError": "continueRegularOutput",
+      "notes": "Checks whether the service already responds.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3281f061-bc47-413d-a43b-23119b565718",
+              "leftValue": "={{ $('Whitelist + cooldown').first().json.precheck === true && Number($json.statusCode) >= 200 && Number($json.statusCode) < 400 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1a726e1e-80b5-4eec-8013-95014c0e63a9",
+      "name": "Already responding?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        360
+      ],
+      "notes": "Yes (precheck only) = no restart. No = reboot.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "authentication": "webhook",
+        "content": "=ℹ️ **Self-healing: {{ $('Whitelist + cooldown').first().json.ctName }} (CT {{ $('Whitelist + cooldown').first().json.vmid }}) already responds, no restart done**\nMonitor: {{ $('Whitelist + cooldown').first().json.monitorName }}\nHealthcheck HTTP {{ $json.statusCode }}. If the monitor stays DOWN in Kuma, check manually.",
+        "options": {}
+      },
+      "id": "cd388168-f86a-4e39-83ae-cfa04605d692",
+      "name": "Discord no restart (info)",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        360
+      ],
+      "notes": "Info: service responds, not restarted.",
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const d = $('Whitelist + cooldown').first().json;\nconst sd = $getWorkflowStaticData('global');\nsd.last = sd.last || {};\nsd.last[String(d.monitorId)] = Date.now();\nreturn [{ json: d }];\n"
+      },
+      "id": "ee643756-146f-4857-a3c5-ceda9790c3a8",
+      "name": "Save cooldown",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        720
+      ],
+      "notes": "Saves the reboot time for the 60 min limit.",
+      "notesInFlow": true
+    },
+    {
+      "id": "9ece3fd3-dad4-4c37-aa2c-177d84e05315",
+      "name": "Restore data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        1440
+      ],
+      "notes": "CT data for the restore offer.",
+      "notesInFlow": true,
+      "parameters": {
+        "jsCode": "const t = $('Whitelist + cooldown').first().json;\nreturn [{ json: { vmid: t.vmid, ctName: t.ctName, health: t.health, okExtra: t.okExtra || [] } }];"
+      }
+    },
+    {
+      "id": "61f74981-a69c-44c7-a0b1-2f44b82071f4",
+      "name": "Offer restore from NAS",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2100,
+        1440
+      ],
+      "notes": "Restores only after confirmation. Does not wait.",
+      "notesInFlow": true,
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "RESTORE_WORKFLOW_ID"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "5a3e0000-0000-4000-8000-0000000000b1",
+      "name": "Step 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        -140
+      ],
+      "parameters": {
+        "content": "## ① Kuma outage and whitelist → may automation act? down to ②",
+        "width": 1500,
+        "height": 330,
+        "color": 5
+      }
+    },
+    {
+      "id": "5a3e0000-0000-4000-8000-0000000000b2",
+      "name": "Step 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        220
+      ],
+      "parameters": {
+        "content": "## ② Check the CT first → not responding? down to ③",
+        "width": 1500,
+        "height": 330,
+        "color": 5
+      }
+    },
+    {
+      "id": "5a3e0000-0000-4000-8000-0000000000b3",
+      "name": "Step 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        580
+      ],
+      "parameters": {
+        "content": "## ③ Reboot CT → down to ④",
+        "width": 1500,
+        "height": 330,
+        "color": 3
+      }
+    },
+    {
+      "id": "5a3e0000-0000-4000-8000-0000000000b4",
+      "name": "Step 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        940
+      ],
+      "parameters": {
+        "content": "## ④ Verify after reboot → OK: done | failed: ⑤",
+        "width": 1500,
+        "height": 330,
+        "color": 4
+      }
+    },
+    {
+      "id": "5a3e0000-0000-4000-8000-0000000000b5",
+      "name": "Step 5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1700,
+        -140
+      ],
+      "parameters": {
+        "content": "## ⑤ Automation is not enough: critical alert",
+        "width": 600,
+        "height": 1410,
+        "color": 3
+      }
+    },
+    {
+      "id": "5a3e0000-0000-4000-8000-0000000000b6",
+      "name": "Step 6",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1700,
+        1300
+      ],
+      "parameters": {
+        "content": "## ⑥ Offer restore from NAS (needs confirmation)",
+        "width": 600,
+        "height": 330,
+        "color": 6
+      }
     }
   ],
   "connections": {
@@ -457,8 +724,7 @@
             "type": "main",
             "index": 0
           }
-        ],
-        []
+        ]
       ]
     },
     "Whitelist + cooldown": {
@@ -476,7 +742,7 @@
       "main": [
         [
           {
-            "node": "PVE stav CT",
+            "node": "PVE CT status",
             "type": "main",
             "index": 0
           }
@@ -490,7 +756,7 @@
         ]
       ]
     },
-    "PVE stav CT": {
+    "PVE CT status": {
       "main": [
         [
           {
@@ -505,7 +771,7 @@
       "main": [
         [
           {
-            "node": "PVE reboot CT",
+            "node": "Healthcheck before reboot",
             "type": "main",
             "index": 0
           }
@@ -599,6 +865,62 @@
             "node": "Discord CRITICAL",
             "type": "main",
             "index": 0
+          },
+          {
+            "node": "Restore data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Healthcheck before reboot": {
+      "main": [
+        [
+          {
+            "node": "Already responding?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already responding?": {
+      "main": [
+        [
+          {
+            "node": "Discord no restart (info)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save cooldown",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save cooldown": {
+      "main": [
+        [
+          {
+            "node": "PVE reboot CT",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore data": {
+      "main": [
+        [
+          {
+            "node": "Offer restore from NAS",
+            "type": "main",
+            "index": 0
           }
         ]
       ]
@@ -607,7 +929,9 @@
   "active": false,
   "settings": {
     "executionOrder": "v1",
-    "timezone": "Europe/Prague"
+    "timezone": "Europe/Prague",
+    "errorWorkflow": "ERROR_WORKFLOW_ID",
+    "binaryMode": "separate"
   },
   "pinData": {},
   "tags": []

@@ -1,0 +1,1333 @@
+{
+  "name": "Restore CT from NAS (on confirmation)",
+  "nodes": [
+    {
+      "id": "51c2c1f8-a97b-4b99-ae33-b056a5a09c67",
+      "name": "Input",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "notes": "Receives vmid, ctName, health (called by self-healing).",
+      "notesInFlow": true
+    },
+    {
+      "id": "76b50065-2c5d-4faf-8b72-c96fbb8c035f",
+      "name": "Backups on NAS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        0
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/storage/BACKUP_STORAGE/content?content=backup&vmid={{ $('Input').first().json.vmid }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        }
+      },
+      "notes": "Lists backups of the CT.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "fceb28c9-d9f1-4926-9c7e-c2dcdd9a0d36",
+      "name": "CT config",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        0
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Input').first().json.vmid }}/config",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        }
+      },
+      "notes": "Finds which storage the CT lives on.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "d7d26b8f-7718-4108-bbcf-29abf4be9523",
+      "name": "Pick backup",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const ALLOWED = [101]; // only these CTs can be restored\nconst inp = $('Input').first().json;\nconst vmid = Number(inp.vmid);\nif (!ALLOWED.includes(vmid)) throw new Error('CT ' + vmid + ' is not allowed to be restored');\nconst list = ($('Backups on NAS').first().json.data || [])\n  .filter(b => Number(b.vmid) === vmid && !String(b.notes || '').startsWith('PRE-RESTORE'))\n  .sort((a, b) => b.ctime - a.ctime);\nif (!list.length) throw new Error('No backup of CT ' + vmid + ' on the NAS');\nconst rootfs = $('CT config').first().json.data?.rootfs;\nif (!rootfs) throw new Error('Cannot determine the disk of CT ' + vmid);\nconst b = list[0];\nreturn [{ json: { ...inp, vmid, volid: b.volid, storage: rootfs.split(':')[0],\n  date: new Date(b.ctime * 1000).toLocaleString('en-GB', { timeZone: 'Europe/Prague' }),\n  mb: Math.round(b.size / 1048576) } }];\n"
+      },
+      "notes": "Latest nightly backup, allowed CTs only.",
+      "notesInFlow": true
+    },
+    {
+      "id": "f02bc40f-6ed6-4d42-b7dc-9e00303faf05",
+      "name": "Discord restore offer",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "authentication": "webhook",
+        "content": "=🛠️ **Restart did not help: {{ $json.ctName }} (CT {{ $json.vmid }})**\nLatest backup: {{ $json.date }} ({{ $json.mb }} MB). Changes made since then will be lost.\nRestore (valid 24 h, home network or VPN only): {{ $execution.resumeFormUrl.replace('//localhost:5678','//N8N_HOST:5678') }}",
+        "options": {}
+      },
+      "notes": "Sends the offer with a link.",
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "43ae491c-cea9-480a-aa1f-fb7218aadccc",
+      "name": "Wait for confirmation",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1500,
+        0
+      ],
+      "parameters": {
+        "resume": "form",
+        "formTitle": "Restore CT from backup",
+        "formDescription": "=CT {{ $('Pick backup').first().json.vmid }} ({{ $('Pick backup').first().json.ctName }}) will be overwritten with the backup from {{ $('Pick backup').first().json.date }}. Type the CT number to confirm.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "CT number",
+              "requiredField": true
+            }
+          ]
+        },
+        "limitWaitTime": true,
+        "limitType": "afterTimeInterval",
+        "resumeAmount": 24,
+        "resumeUnit": "hours",
+        "options": {}
+      },
+      "notes": "Form, waits max 24 h.",
+      "notesInFlow": true
+    },
+    {
+      "id": "af659e1e-c511-40e9-91de-84715074e969",
+      "name": "Confirmed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1800,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "80fb41c1-b4c3-4357-93fc-6a5dda30e474",
+              "leftValue": "={{ String($json['CT number'] || '').trim() === String($('Pick backup').first().json.vmid) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "The number must match.",
+      "notesInFlow": true
+    },
+    {
+      "id": "bff0f325-83fc-4ab5-ba50-a7dd7bb9256a",
+      "name": "Discord not restored",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        2100,
+        0
+      ],
+      "parameters": {
+        "authentication": "webhook",
+        "content": "=ℹ️ Restore of CT {{ $('Pick backup').first().json.vmid }} did not run (not confirmed or timed out).",
+        "options": {}
+      },
+      "notes": "Nothing changed.",
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "9826bf34-d45d-46b6-8849-ba8c17e131b1",
+      "name": "Back up current state",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        360
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/vzdump",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        },
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ vmid: String($('Pick backup').first().json.vmid), storage: 'BACKUP_STORAGE', mode: 'snapshot', compress: 'zstd', remove: 0, 'notes-template': 'PRE-RESTORE ' + $('Pick backup').first().json.ctName }) }}"
+      },
+      "notes": "Saves the broken state to the NAS.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "cddec20f-f27b-4f8b-b2c2-85e072c393c0",
+      "name": "Backup: wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        300,
+        360
+      ],
+      "parameters": {
+        "amount": 10
+      },
+      "notes": "10 s",
+      "notesInFlow": true
+    },
+    {
+      "id": "a1be9547-060f-4f27-a055-6267f2455a99",
+      "name": "Backup: status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        360
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/tasks/{{ encodeURIComponent($('Back up current state').first().json.data) }}/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        }
+      },
+      "notes": "Proxmox task status.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "fc04aa32-5987-436d-8564-26d196e6c2ad",
+      "name": "Backup: running?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "fefb1814-3495-4ae6-8b0f-60f0d1e8dd00",
+              "leftValue": "={{ $json.data?.status === 'running' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "Yes = keep waiting.",
+      "notesInFlow": true
+    },
+    {
+      "id": "da46ea43-ca4d-4167-9373-88127358b820",
+      "name": "Backup: OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8269bcbf-ddc2-42c6-97df-d3e0c6f82bf2",
+              "leftValue": "={{ String($('Backup: status').last().json.data?.exitstatus || '').match(/^(OK|WARNINGS)/) !== null }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "No = stop and report.",
+      "notesInFlow": true
+    },
+    {
+      "id": "5e353aa4-68b7-4b20-a259-5142f87bb614",
+      "name": "Stop CT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        720
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Pick backup').first().json.vmid }}/status/stop",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        },
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ \"{}\" }}"
+      },
+      "notes": "Hard stop.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "f3780a32-df82-4aa2-9f3b-b57cd2f918e4",
+      "name": "Stop: wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        300,
+        720
+      ],
+      "parameters": {
+        "amount": 10
+      },
+      "notes": "10 s",
+      "notesInFlow": true
+    },
+    {
+      "id": "8dd54265-bb4e-433a-b85c-db64c6c05927",
+      "name": "Stop: status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        720
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/tasks/{{ encodeURIComponent($('Stop CT').first().json.data) }}/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        }
+      },
+      "notes": "Proxmox task status.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "762beb4b-24bb-453e-af70-4da726e15a7d",
+      "name": "Stop: running?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        720
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5b4da270-8bdc-4d99-8aa4-36df113febc7",
+              "leftValue": "={{ $json.data?.status === 'running' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "Yes = keep waiting.",
+      "notesInFlow": true
+    },
+    {
+      "id": "27304661-dafa-4612-b6a3-8c9165b94b6b",
+      "name": "Stop: OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        720
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a5a007a4-5fbd-427a-88e7-889e1388025e",
+              "leftValue": "={{ String($('Stop: status').last().json.data?.exitstatus || '').match(/^(OK|WARNINGS)/) !== null }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "No = stop and report.",
+      "notesInFlow": true
+    },
+    {
+      "id": "a563c624-bdd0-4256-8393-2062e5fac2eb",
+      "name": "Restore backup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        1080
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        },
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ vmid: $('Pick backup').first().json.vmid, ostemplate: $('Pick backup').first().json.volid, storage: $('Pick backup').first().json.storage, restore: 1, force: 1 }) }}"
+      },
+      "notes": "Overwrites the CT with the backup, same IP.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "e814165d-e089-458f-8f67-87dcb06fb0c2",
+      "name": "Restore: wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        300,
+        1080
+      ],
+      "parameters": {
+        "amount": 10
+      },
+      "notes": "10 s",
+      "notesInFlow": true
+    },
+    {
+      "id": "a95d9863-66c3-4187-865d-39e0f319a069",
+      "name": "Restore: status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        1080
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/tasks/{{ encodeURIComponent($('Restore backup').first().json.data) }}/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        }
+      },
+      "notes": "Proxmox task status.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "74415cf1-861b-4040-9ec8-fb1e9eb2fd59",
+      "name": "Restore: running?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        1080
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "34ddd1a7-1d7b-470a-9c84-c22ae6ffca43",
+              "leftValue": "={{ $json.data?.status === 'running' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "Yes = keep waiting.",
+      "notesInFlow": true
+    },
+    {
+      "id": "1a38c407-182b-4e2a-bd3c-87928048caf2",
+      "name": "Restore: OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        1080
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d7364007-d4b9-41c5-a2b2-9790e74ef7be",
+              "leftValue": "={{ String($('Restore: status').last().json.data?.exitstatus || '').match(/^(OK|WARNINGS)/) !== null }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "No = stop and report.",
+      "notesInFlow": true
+    },
+    {
+      "id": "6656b629-8493-48bb-8ef0-1080b09c975b",
+      "name": "Start CT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        1440
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Pick backup').first().json.vmid }}/status/start",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        },
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ \"{}\" }}"
+      },
+      "notes": "Starts the restored CT.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "492bee69-596d-49da-afe3-823da3c6b224",
+      "name": "Start: wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        300,
+        1440
+      ],
+      "parameters": {
+        "amount": 10
+      },
+      "notes": "10 s",
+      "notesInFlow": true
+    },
+    {
+      "id": "9bff8e9f-8c4c-4d4a-95c1-eb781be2f295",
+      "name": "Start: status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        1440
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/tasks/{{ encodeURIComponent($('Start CT').first().json.data) }}/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        }
+      },
+      "notes": "Proxmox task status.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "198a5218-5297-4a06-8d1f-0150619e5d07",
+      "name": "Start: running?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        1440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "919e00a5-2b3a-4c28-9a4a-b6f507800fb4",
+              "leftValue": "={{ $json.data?.status === 'running' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "Yes = keep waiting.",
+      "notesInFlow": true
+    },
+    {
+      "id": "68531c08-919d-4ff3-99ed-98abbcc882fe",
+      "name": "Start: OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        1440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "88a3f5f2-78d2-4f9c-ae63-fd36d03abced",
+              "leftValue": "={{ String($('Start: status').last().json.data?.exitstatus || '').match(/^(OK|WARNINGS)/) !== null }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "notes": "No = stop and report.",
+      "notesInFlow": true
+    },
+    {
+      "id": "435a927c-9e89-4aeb-b256-d4bf83227265",
+      "name": "Wait 60 s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        1800
+      ],
+      "parameters": {
+        "amount": 60
+      },
+      "notes": "Time to come up.",
+      "notesInFlow": true
+    },
+    {
+      "id": "1397a9d3-7ce8-45de-9b1e-d3bdeaf60d8d",
+      "name": "Healthcheck",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        1800
+      ],
+      "parameters": {
+        "url": "={{ $('Pick backup').first().json.health }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "notes": "Checks the service.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 15000
+    },
+    {
+      "id": "2a0bde6f-d3f3-4910-a270-344fca860787",
+      "name": "Discord result",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        600,
+        1800
+      ],
+      "parameters": {
+        "authentication": "webhook",
+        "content": "={{ (Number($json.statusCode) >= 200 && Number($json.statusCode) < 400) || ($('Pick backup').first().json.okExtra || []).includes(Number($json.statusCode)) ? '✅ Restore finished, service responds' : '🚨 CT restored, but the service does not respond' }}: {{ $('Pick backup').first().json.ctName }} (CT {{ $('Pick backup').first().json.vmid }}), backup from {{ $('Pick backup').first().json.date }}.",
+        "options": {}
+      },
+      "notes": "Result.",
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "a8a56a10-d8b5-4517-9eac-4436c4bdfcd3",
+      "name": "Discord restore failed",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        1900,
+        900
+      ],
+      "parameters": {
+        "authentication": "webhook",
+        "content": "=🚨 **Restore of CT {{ $('Pick backup').first().json.vmid }} failed** at step \"{{ $prevNode.name }}\". Trying to start the CT again, still check it in Proxmox (Task log).",
+        "options": {}
+      },
+      "notes": "Stops and reports.",
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "cc01ffc1-8855-4e0e-a026-ba0245ba93a9",
+      "name": "Step 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        -140
+      ],
+      "parameters": {
+        "content": "## ① Offer and confirmation → confirmed? down to ②",
+        "width": 2400,
+        "height": 330,
+        "color": 5
+      }
+    },
+    {
+      "id": "2a44b0a9-d4e6-48d9-bca5-cf7f2ab319fb",
+      "name": "Step 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        220
+      ],
+      "parameters": {
+        "content": "## ② Back up the broken state → OK: ③ | failed: Discord",
+        "width": 1500,
+        "height": 330,
+        "color": 5
+      }
+    },
+    {
+      "id": "4b847867-a0be-4cfb-9048-729ac8514129",
+      "name": "Step 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        580
+      ],
+      "parameters": {
+        "content": "## ③ Stop CT → OK: ④ | failed: Discord",
+        "width": 1500,
+        "height": 330,
+        "color": 3
+      }
+    },
+    {
+      "id": "e457bde2-9ba0-4e02-9cdb-98aab9195635",
+      "name": "Step 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        940
+      ],
+      "parameters": {
+        "content": "## ④ Restore backup (overwrites the CT!) → OK: ⑤ | failed: Discord",
+        "width": 1500,
+        "height": 330,
+        "color": 3
+      }
+    },
+    {
+      "id": "f73b0226-4f2e-4a2d-8362-9f848db7866a",
+      "name": "Step 5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        1300
+      ],
+      "parameters": {
+        "content": "## ⑤ Start CT → OK: ⑥ | failed: Discord",
+        "width": 1500,
+        "height": 330,
+        "color": 5
+      }
+    },
+    {
+      "id": "eddfe493-2edf-489f-bb5b-1ac2e91bfc26",
+      "name": "Step 6",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        1660
+      ],
+      "parameters": {
+        "content": "## ⑥ Verify the service and report ✅",
+        "width": 900,
+        "height": 330,
+        "color": 4
+      }
+    },
+    {
+      "id": "2bab069a-bbf5-4da5-91d3-9562e9c747c6",
+      "name": "Safety net: start CT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        900
+      ],
+      "parameters": {
+        "url": "=https://PROXMOX_HOST:8006/api2/json/nodes/PVE_NODE/lxc/{{ $('Pick backup').first().json.vmid }}/status/start",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "timeout": 20000
+        },
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ \"{}\" }}"
+      },
+      "notes": "If the restore fails, tries to start the CT again.",
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Input": {
+      "main": [
+        [
+          {
+            "node": "Backups on NAS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backups on NAS": {
+      "main": [
+        [
+          {
+            "node": "CT config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CT config": {
+      "main": [
+        [
+          {
+            "node": "Pick backup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick backup": {
+      "main": [
+        [
+          {
+            "node": "Discord restore offer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discord restore offer": {
+      "main": [
+        [
+          {
+            "node": "Wait for confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for confirmation": {
+      "main": [
+        [
+          {
+            "node": "Confirmed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmed?": {
+      "main": [
+        [
+          {
+            "node": "Back up current state",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Discord not restored",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Back up current state": {
+      "main": [
+        [
+          {
+            "node": "Backup: wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backup: wait": {
+      "main": [
+        [
+          {
+            "node": "Backup: status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backup: status": {
+      "main": [
+        [
+          {
+            "node": "Backup: running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backup: running?": {
+      "main": [
+        [
+          {
+            "node": "Backup: wait",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Backup: OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backup: OK?": {
+      "main": [
+        [
+          {
+            "node": "Stop CT",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Discord restore failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop CT": {
+      "main": [
+        [
+          {
+            "node": "Stop: wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop: wait": {
+      "main": [
+        [
+          {
+            "node": "Stop: status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop: status": {
+      "main": [
+        [
+          {
+            "node": "Stop: running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop: running?": {
+      "main": [
+        [
+          {
+            "node": "Stop: wait",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop: OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop: OK?": {
+      "main": [
+        [
+          {
+            "node": "Restore backup",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Discord restore failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore backup": {
+      "main": [
+        [
+          {
+            "node": "Restore: wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore: wait": {
+      "main": [
+        [
+          {
+            "node": "Restore: status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore: status": {
+      "main": [
+        [
+          {
+            "node": "Restore: running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore: running?": {
+      "main": [
+        [
+          {
+            "node": "Restore: wait",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Restore: OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore: OK?": {
+      "main": [
+        [
+          {
+            "node": "Start CT",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Discord restore failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start CT": {
+      "main": [
+        [
+          {
+            "node": "Start: wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start: wait": {
+      "main": [
+        [
+          {
+            "node": "Start: status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start: status": {
+      "main": [
+        [
+          {
+            "node": "Start: running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start: running?": {
+      "main": [
+        [
+          {
+            "node": "Start: wait",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Start: OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start: OK?": {
+      "main": [
+        [
+          {
+            "node": "Wait 60 s",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Discord restore failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 60 s": {
+      "main": [
+        [
+          {
+            "node": "Healthcheck",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Healthcheck": {
+      "main": [
+        [
+          {
+            "node": "Discord result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discord restore failed": {
+      "main": [
+        [
+          {
+            "node": "Safety net: start CT",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "ERROR_WORKFLOW_ID"
+  },
+  "pinData": {},
+  "tags": []
+}
